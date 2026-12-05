@@ -1,0 +1,18 @@
+# Binarios compilados
+cpu/calima_cpu
+gpu/calima_gpu
+*.out
+*.exe
+
+# Reportes de perfilado NVIDIA Nsight
+*.nsys-rep
+*.sqlite
+*.qdrep
+
+# Imágenes generadas de salida (solo subimos las originales)
+data/out_*
+resultados/*.jpeg
+
+# Entorno Python / Jupyter
+.ipynb_checkpoints/
+__pycache__/

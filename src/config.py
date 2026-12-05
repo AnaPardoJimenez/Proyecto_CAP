@@ -26,13 +26,6 @@ DATASET_IMAGENES = [
 MAX_CHUNK_BYTES = 60 * 1024 * 1024  # 60 MB (62.914.560 bytes, múltiplo de 3)
 JPEG_QUALITY = 85
 
-# Configuraciones de malla CUDA (blockSize, gridSize)
-CONFIGS_CUDA = [
-    {"nombre": "128x96_100occ", "block_size": 128, "grid_size": 96},
-    {"nombre": "256x48_100occ", "block_size": 256, "grid_size": 48},
-    {"nombre": "1024x8_66occ",  "block_size": 1024, "grid_size": 8},
-]
-
 # --- FACTORES DE ESCALADO ARQUITECTÓNICO (COLAB -> ORIN NANO) ---
 ALPHA_BW_GPU = 4.41       # Escalado ancho de banda T4 (300 GB/s) -> Orin Nano (68 GB/s)
 ALPHA_AHORRO_GPU = 2.00   # Penalización latencia modo 7W (306 MHz / 34 GB/s) frente a 15W

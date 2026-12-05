@@ -16,3 +16,5 @@ resultados/*.jpeg
 # Entorno Python / Jupyter
 .ipynb_checkpoints/
 __pycache__/
+
+src/*.so

@@ -1,0 +1,318 @@
+#include <cuda_runtime.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <unistd.h>
+#include <sys/time.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
+#define MAX_CHUNK_BYTES (60ULL * 1024ULL * 1024ULL) // 62.914.560 bytes (múltiplo de 3)
+
+// Códigos de estado para tolerancia a fallos espaciales
+#define STATUS_OK 0
+#define STATUS_SEU_INVALID_COUNT 1
+#define STATUS_SEU_BORDERLINE 2
+#define STATUS_SEFI_RESET 3
+#define STATUS_ERROR -1
+
+typedef struct {
+    int width;
+    int height;
+    int num_chunks;
+    unsigned long long total_pixels;
+    unsigned long long calima_pixels;
+    double p_calima;
+    int seleccionada;
+    double t_h2d_ms;
+    double t_kernel_ms;
+    double t_d2h_ms;
+    int status;
+} ResultadoGPU;
+
+static uint8_t* d_in = NULL;
+static uint8_t* d_out = NULL;
+static unsigned int* d_count = NULL;
+static int gpu_inicializada = 0;
+
+static double ahora_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (tv.tv_sec * 1000.0) + (tv.tv_usec / 1000.0);
+}
+
+__global__ void calima_kernel(
+    const uint8_t* __restrict__ in,
+    uint8_t* __restrict__ out,
+    size_t num_pixels,
+    unsigned int* __restrict__ global_count
+) {
+    extern __shared__ unsigned int sdata[];
+
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)blockDim.x * gridDim.x;
+    unsigned int local_count = 0;
+
+    for (size_t i = idx; i < num_pixels; i += stride) {
+        size_t base = i * 3;
+        uint8_t r = in[base];
+        uint8_t g = in[base + 1];
+        uint8_t b = in[base + 2];
+
+        bool es_calima =
+            (r >= 115 && r <= 245) &&
+            (g >= 90  && g <= 225) &&
+            (b >= 55  && b <= 195) &&
+            (r > g && g > b) &&
+            ((int)r - (int)b >= 22) &&
+            ((int)r - (int)g >= 7) &&
+            ((int)g - (int)b >= 10);
+
+        if (es_calima) {
+            local_count++;
+            out[base]     = r;
+            out[base + 1] = g;
+            out[base + 2] = b;
+        } else {
+            uint8_t y = (uint8_t)(0.2989f * (float)r + 0.5870f * (float)g + 0.1140f * (float)b);
+            out[base]     = y;
+            out[base + 1] = y;
+            out[base + 2] = y;
+        }
+    }
+
+    sdata[threadIdx.x] = local_count;
+    __syncthreads();
+
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        atomicAdd(global_count, sdata[0]);
+    }
+}
+
+extern "C" {
+
+int gpu_init(void) {
+    if (gpu_inicializada) return 0;
+
+    if (cudaMalloc((void**)&d_in, MAX_CHUNK_BYTES) != cudaSuccess) return -1;
+    if (cudaMalloc((void**)&d_out, MAX_CHUNK_BYTES) != cudaSuccess) {
+        cudaFree(d_in);
+        return -1;
+    }
+    if (cudaMalloc((void**)&d_count, sizeof(unsigned int)) != cudaSuccess) {
+        cudaFree(d_in);
+        cudaFree(d_out);
+        return -1;
+    }
+
+    gpu_inicializada = 1;
+    return 0;
+}
+
+void gpu_cleanup(void) {
+    if (!gpu_inicializada) return;
+    if (d_in) cudaFree(d_in);
+    if (d_out) cudaFree(d_out);
+    if (d_count) cudaFree(d_count);
+    d_in = NULL;
+    d_out = NULL;
+    d_count = NULL;
+    gpu_inicializada = 0;
+}
+
+int gpu_reset_sefi(void) {
+    cudaDeviceReset();
+    d_in = NULL;
+    d_out = NULL;
+    d_count = NULL;
+    gpu_inicializada = 0;
+    return gpu_init();
+}
+
+ResultadoGPU gpu_procesar_imagen(
+    const char* input_path,
+    const char* output_path,
+    double p_umbral,
+    int jpeg_quality,
+    int block_size,
+    int grid_size,
+    int inject_seu,
+    int simulate_sefi,
+    double timeout_ms
+) {
+    ResultadoGPU res;
+    memset(&res, 0, sizeof(ResultadoGPU));
+    res.status = STATUS_OK;
+
+    if (!gpu_inicializada && gpu_init() != 0) {
+        res.status = STATUS_ERROR;
+        return res;
+    }
+
+    int width = 0, height = 0, channels = 0;
+    uint8_t* h_in = stbi_load(input_path, &width, &height, &channels, 3);
+    if (!h_in) {
+        res.status = STATUS_ERROR;
+        return res;
+    }
+
+    res.width = width;
+    res.height = height;
+    res.total_pixels = (unsigned long long)width * (unsigned long long)height;
+
+    size_t row_bytes = (size_t)width * 3;
+    int max_rows_per_chunk = (int)(MAX_CHUNK_BYTES / row_bytes);
+    if (max_rows_per_chunk <= 0) {
+        stbi_image_free(h_in);
+        res.status = STATUS_ERROR;
+        return res;
+    }
+
+    int num_chunks = (height + max_rows_per_chunk - 1) / max_rows_per_chunk;
+    res.num_chunks = num_chunks;
+
+    uint8_t* h_out = (uint8_t*)malloc((size_t)width * (size_t)height * 3);
+    if (!h_out) {
+        stbi_image_free(h_in);
+        res.status = STATUS_ERROR;
+        return res;
+    }
+
+    cudaMemset(d_count, 0, sizeof(unsigned int));
+
+    cudaEvent_t ev_start, ev_stop;
+    cudaEventCreate(&ev_start);
+    cudaEventCreate(&ev_stop);
+
+    size_t shared_mem_bytes = (size_t)block_size * sizeof(unsigned int);
+
+    for (int start_row = 0; start_row < height; start_row += max_rows_per_chunk) {
+        int rows_in_chunk = height - start_row;
+        if (rows_in_chunk > max_rows_per_chunk) {
+            rows_in_chunk = max_rows_per_chunk;
+        }
+
+        size_t chunk_pixels = (size_t)rows_in_chunk * (size_t)width;
+        size_t chunk_bytes = chunk_pixels * 3;
+        size_t byte_offset = (size_t)start_row * row_bytes;
+        float ms = 0.0f;
+
+        // 1. Copia H2D
+        cudaEventRecord(ev_start, 0);
+        cudaMemcpy(d_in, h_in + byte_offset, chunk_bytes, cudaMemcpyHostToDevice);
+        cudaEventRecord(ev_stop, 0);
+        cudaEventSynchronize(ev_stop);
+        cudaEventElapsedTime(&ms, ev_start, ev_stop);
+        res.t_h2d_ms += (double)ms;
+
+        // 2. Ejecución Kernel + Watchdog SEFI
+        cudaEventRecord(ev_start, 0);
+        calima_kernel<<<grid_size, block_size, shared_mem_bytes>>>(
+            d_in, d_out, chunk_pixels, d_count
+        );
+        cudaEventRecord(ev_stop, 0);
+
+        double t_watch_start = ahora_ms();
+        while (cudaEventQuery(ev_stop) == cudaErrorNotReady) {
+            if ((ahora_ms() - t_watch_start) > timeout_ms) {
+                cudaEventDestroy(ev_start);
+                cudaEventDestroy(ev_stop);
+                free(h_out);
+                stbi_image_free(h_in);
+                gpu_reset_sefi();
+                res.status = STATUS_SEFI_RESET;
+                return res;
+            }
+            usleep(50);
+        }
+
+        if (simulate_sefi == 1) {
+            cudaEventDestroy(ev_start);
+            cudaEventDestroy(ev_stop);
+            free(h_out);
+            stbi_image_free(h_in);
+            gpu_reset_sefi();
+            res.status = STATUS_SEFI_RESET;
+            return res;
+        }
+
+        cudaEventElapsedTime(&ms, ev_start, ev_stop);
+        res.t_kernel_ms += (double)ms;
+
+        // Si hay múltiples bloques (>60 MB), volcamos cada bloque al host para no sobrescribir d_out
+        if (num_chunks > 1) {
+            cudaEventRecord(ev_start, 0);
+            cudaMemcpy(h_out + byte_offset, d_out, chunk_bytes, cudaMemcpyDeviceToHost);
+            cudaEventRecord(ev_stop, 0);
+            cudaEventSynchronize(ev_stop);
+            cudaEventElapsedTime(&ms, ev_start, ev_stop);
+            res.t_d2h_ms += (double)ms;
+        }
+    }
+
+    // Leer contador global (4 bytes)
+    unsigned int h_count = 0;
+    cudaMemcpy(&h_count, d_count, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+
+    // Simulación opcional de bit-flip (SEU)
+    if (inject_seu == 1) {
+        h_count ^= (1U << 30); // Corrupción de bit alto -> conteo > total_pixels
+    } else if (inject_seu == 2) {
+        // Simula perturbación cerca del umbral de decisión
+        h_count = (unsigned int)((p_umbral / 100.0) * (double)res.total_pixels);
+    }
+
+    res.calima_pixels = (unsigned long long)h_count;
+    res.p_calima = ((double)h_count / (double)res.total_pixels) * 100.0;
+
+    // Validación SEU en host
+    const double EPSILON_UMBRAL = 0.25; // Banda de incertidumbre +/- 0.25%
+    if ((unsigned long long)h_count > res.total_pixels) {
+        res.status = STATUS_SEU_INVALID_COUNT;
+    } else if (fabs(res.p_calima - p_umbral) < EPSILON_UMBRAL) {
+        res.status = STATUS_SEU_BORDERLINE;
+    }
+
+    // Selección y copia D2H condicional (para imágenes <= 60 MB)
+    if (res.status == STATUS_OK && res.p_calima > p_umbral) {
+        res.seleccionada = 1;
+        if (num_chunks == 1) {
+            float ms = 0.0f;
+            size_t total_bytes = res.total_pixels * 3;
+            cudaEventRecord(ev_start, 0);
+            cudaMemcpy(h_out, d_out, total_bytes, cudaMemcpyDeviceToHost);
+            cudaEventRecord(ev_stop, 0);
+            cudaEventSynchronize(ev_stop);
+            cudaEventElapsedTime(&ms, ev_start, ev_stop);
+            res.t_d2h_ms = (double)ms;
+        }
+        if (output_path != NULL && output_path[0] != '\0') {
+            stbi_write_jpg(output_path, width, height, 3, h_out, jpeg_quality);
+        }
+    } else {
+        res.seleccionada = 0;
+        if (num_chunks > 1) {
+            // Si no se selecciona para descarga, no se transmite por radio
+            res.t_d2h_ms = 0.0;
+        }
+    }
+
+    cudaEventDestroy(ev_start);
+    cudaEventDestroy(ev_stop);
+    free(h_out);
+    stbi_image_free(h_in);
+    return res;
+}
+
+} // extern "C"

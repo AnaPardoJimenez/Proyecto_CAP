@@ -6,6 +6,12 @@
 #include <unistd.h>
 #include <sys/time.h>
 
+#include "calima_pixel.h"
+
+#ifndef CALIMA_REVISAR_UMBRAL
+#define CALIMA_REVISAR_UMBRAL 1
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -19,6 +25,9 @@
 #define STATUS_SEU_BORDERLINE 2
 #define STATUS_SEFI_RESET 3
 #define STATUS_ERROR -1
+#define STATUS_ERROR_LECTURA -2
+#define STATUS_ERROR_ESCRITURA -3
+#define STATUS_ERROR_CUDA -4
 
 // Estructura del resultado del procesamiento
 typedef struct {    
@@ -65,27 +74,7 @@ __global__ void calima_kernel(const uint8_t* __restrict__ in, uint8_t* __restric
     // Cada hilo ejecuta mas de un pixel a partir de un grid-stride
     for (size_t i = idx; i < num_pixels; i += stride) {
         size_t base = i * 3;
-        uint8_t r = in[base];
-        uint8_t g = in[base + 1];
-        uint8_t b = in[base + 2];
-
-        // Se evaluan las reglas definidas para detectar la calima
-        bool es_calima = (r >= 115 && r <= 245) && (g >= 90  && g <= 225) && (b >= 55  && b <= 195) &&  // (1)
-                         (r > g && g > b) &&                                                            // (2)
-                         ((int)r - (int)b >= 22) && ((int)r - (int)g >= 7) && ((int)g - (int)b >= 10);  // (3)
-
-        // Si hay calima, se suma el numero 1 al recuento de pxiles con calima del hilo y se deja como esta y si no se pasa a grises
-        if (es_calima) {
-            local_count++;
-            out[base]     = r;
-            out[base + 1] = g;
-            out[base + 2] = b;
-        } else {
-            uint8_t y = (uint8_t)(0.2989f * (float)r + 0.5870f * (float)g + 0.1140f * (float)b);
-            out[base]     = y;
-            out[base + 1] = y;
-            out[base + 2] = y;
-        }
+        local_count += procesar_pixel_calima(in + base, out + base);
     }
 
     // Cada hilo guarda el numero de pixeles detectados con calima
@@ -153,14 +142,14 @@ int gpu_reset_sefi(void) {
  * Procesa una imagen
  * 
  * input_path: Ruta de la imagen a procesar
- * output_path: Ruta de la imagen tras el procesamiento, que se puede usar o no
+ * output_path: Ruta donde se guarda la imagen si se selecciona
  * p_umbral: Procentaje umbral que determina si se marca como evento de calima
  * jpeg_quality: Nivel de compresión JPEG entre 1 y 100 (fijado a 85 en src/config.py)
  * block_size: Tamaño del bloque CUDA que se usa (Numero de hilos por bloque)
  * grid_size: Tamaño del grid CUDA que se usa (Numero de bloques lanzados en la malla 1D)
  * inject_sue: Indica si se deben simular eventos SEU (modificacion de bits por radiacion) 
  * simulate_sefi: Indica si se deben simular evento SEFI (cuelgues del kernel CUDA)
- * timeout_ms: Timeout en el que el host espera a que termine el kernel
+ * timeout_ms: Tiempo máximo del watchdog. Un valor de 0 desactiva el watchdog.
  */
 ResultadoGPU gpu_procesar_imagen(const char* input_path, const char* output_path, double p_umbral, int jpeg_quality, int block_size, int grid_size, 
                                  int inject_seu, int simulate_sefi, double timeout_ms) {
@@ -178,7 +167,7 @@ ResultadoGPU gpu_procesar_imagen(const char* input_path, const char* output_path
     int width = 0, height = 0, channels = 0;
     uint8_t* h_in = stbi_load(input_path, &width, &height, &channels, 3);
     if (!h_in) {
-        res.status = STATUS_ERROR;
+        res.status = STATUS_ERROR_LECTURA;
         return res;
     }
 
@@ -248,7 +237,15 @@ ResultadoGPU gpu_procesar_imagen(const char* input_path, const char* output_path
         // Sustituye a cudaEventSynchronize(ev_stop)
         // El if nunca se ejecuta ya que no es posible que se quede colgado el kernel, pero indica el procedimiento a seguir en el espacio
         double t_watch_start = ahora_ms();
-        while (cudaEventQuery(ev_stop) == cudaErrorNotReady) {
+        cudaError_t estado_kernel = cudaGetLastError();
+        if (estado_kernel == cudaSuccess && timeout_ms <= 0.0) {
+            estado_kernel = cudaEventSynchronize(ev_stop);
+        }
+        while (estado_kernel == cudaSuccess && timeout_ms > 0.0) {
+            estado_kernel = cudaEventQuery(ev_stop);
+            if (estado_kernel != cudaErrorNotReady) {
+                break;
+            }
             if ((ahora_ms() - t_watch_start) > timeout_ms) {
                 cudaEventDestroy(ev_start);
                 cudaEventDestroy(ev_stop);
@@ -259,6 +256,16 @@ ResultadoGPU gpu_procesar_imagen(const char* input_path, const char* output_path
                 return res;
             }
             usleep(50);
+            estado_kernel = cudaSuccess;
+        }
+        if (estado_kernel != cudaSuccess) {
+            fprintf(stderr, "CUDA (%s): %s\n", input_path, cudaGetErrorString(estado_kernel));
+            cudaEventDestroy(ev_start);
+            cudaEventDestroy(ev_stop);
+            free(h_out);
+            stbi_image_free(h_in);
+            res.status = STATUS_ERROR_CUDA;
+            return res;
         }
 
         // Se simula un evento SEFI y se reinicia el kernel, marcando la imagen como que se ha tenido que resetear, simulando que el if anterior se ha ejecutado
@@ -306,7 +313,7 @@ ResultadoGPU gpu_procesar_imagen(const char* input_path, const char* output_path
     const double EPSILON_UMBRAL = 0.25; // Banda de incertidumbre +/- 0.25%
     if ((unsigned long long)h_count > res.total_pixels) {
         res.status = STATUS_SEU_INVALID_COUNT;
-    } else if (fabs(res.p_calima - p_umbral) < EPSILON_UMBRAL) {
+    } else if (CALIMA_REVISAR_UMBRAL && fabs(res.p_calima - p_umbral) < EPSILON_UMBRAL) {
         res.status = STATUS_SEU_BORDERLINE;
     }
 
@@ -327,14 +334,9 @@ ResultadoGPU gpu_procesar_imagen(const char* input_path, const char* output_path
         }
 
         // Se guarda la imagen en la ruta indicada
-        if (output_path != NULL && output_path[0] != '\0') {
-            stbi_write_jpg(output_path, width, height, 3, h_out, jpeg_quality);
-        }
-    } else {
-        res.seleccionada = 0;
-        if (num_chunks > 1) {
-            // Si no se selecciona para descarga, no se transmite
-            res.t_d2h_ms = 0.0;
+        if (!stbi_write_jpg(output_path, width, height, 3, h_out, jpeg_quality)) {
+            res.status = STATUS_ERROR_ESCRITURA;
+            res.seleccionada = 0;
         }
     }
 

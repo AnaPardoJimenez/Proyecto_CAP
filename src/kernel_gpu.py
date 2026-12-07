@@ -9,6 +9,9 @@ STATUS_LABELS = {
     2: "SEU_BORDERLINE",
     3: "SEFI_RESET",
     -1: "ERROR",
+    -2: "ERROR_LECTURA",
+    -3: "ERROR_ESCRITURA",
+    -4: "ERROR_CUDA",
 }
 
 # Mapeo de los campos de la estructura del resultado de procesar las imágenes
@@ -68,7 +71,7 @@ class ProcesadorCalimaGPU:
             raise RuntimeError("Fallo al reservar los 120 MB estáticos en VRAM.")
 
     def procesar_imagen(self, nombre_img, input_path, clase="desconocida", p_umbral=config.P_UMBRAL_DEFAULT, 
-                        block_size=128, grid_size=96, prefijo_salida="gpu", inject_seu=0, simulate_sefi=0, timeout_ms=500.0,):
+                        block_size=128, grid_size=96, prefijo_salida="gpu", inject_seu=0, simulate_sefi=0, timeout_ms=500.0):
         """
         Procesa una imagen
         - nombre_img: Imagen a procesar                         - input_path: ruta de la imagen 
@@ -81,7 +84,6 @@ class ProcesadorCalimaGPU:
         """
 
         # Se genera la ruta de salida
-        output_path = ""
         os.makedirs(config.RESULTADOS_DIR, exist_ok=True)
         output_path = os.path.join(config.RESULTADOS_DIR, f"{prefijo_salida}_{nombre_img}")
 
@@ -103,6 +105,7 @@ class ProcesadorCalimaGPU:
         return {
             "imagen": nombre_img,
             "clase": clase,
+            "etiqueta_real": clase,
             "ancho": res.width,
             "alto": res.height,
             "chunks_60mb": res.num_chunks,
@@ -123,7 +126,8 @@ class ProcesadorCalimaGPU:
             "status": STATUS_LABELS.get(res.status, "UNKNOWN"),
         }
 
-    def procesar_dataset(self, block_size, grid_size, p_umbral=config.P_UMBRAL_DEFAULT, prefijo_salida=None):
+    def procesar_dataset(self, block_size, grid_size, p_umbral=config.P_UMBRAL_DEFAULT, prefijo_salida=None,
+                         timeout_ms=500.0):
         """
         Procesa una imagen
         - block_size: Hilos por bloque en CUDA                  - grid_size: Bloque que se lanzan en CUDA
@@ -138,7 +142,8 @@ class ProcesadorCalimaGPU:
         # Se procesan todas las imágenes
         for nombre, ruta, etiqueta in config.DATASET_IMAGENES:
             fila = self.procesar_imagen(nombre_img=nombre, input_path=ruta, clase=etiqueta, p_umbral=p_umbral, 
-                                        block_size=block_size, grid_size=grid_size, prefijo_salida=prefijo_salida)
+                                        block_size=block_size, grid_size=grid_size, prefijo_salida=prefijo_salida,
+                                        timeout_ms=timeout_ms)
             # Si la imagen se ha detectado con problemas SEU (N<nº pixel calima o decision muy justa), se pasa a la siguiente cola
             if fila["status_code"] in (1, 2):
                 cola_segunda_oportunidad.append((nombre, ruta, etiqueta))
@@ -148,8 +153,10 @@ class ProcesadorCalimaGPU:
         # Ejecucion de la segunda cola (Se elimina la inyeccion de eventos SEU)
         for nombre, ruta, etiqueta in cola_segunda_oportunidad:
             fila_reproc = self.procesar_imagen(nombre_img=nombre, input_path=ruta, clase=etiqueta, p_umbral=p_umbral, 
-                                               block_size=block_size, grid_size=grid_size, prefijo_salida=prefijo_salida, inject_seu=0)
-            fila_reproc["status"] = "REPROCESADA_SEU_OK"
+                                               block_size=block_size, grid_size=grid_size, prefijo_salida=prefijo_salida, inject_seu=0,
+                                               timeout_ms=timeout_ms)
+            if fila_reproc["status_code"] == 0:
+                fila_reproc["status"] = "REPROCESADA_SEU_OK"
             resultados.append(fila_reproc)
 
         return resultados

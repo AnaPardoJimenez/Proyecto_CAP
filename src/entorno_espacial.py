@@ -124,22 +124,14 @@ class SimuladorEntornoEspacial:
                             t_comp_orb_ms = 0.0
                             bytes_descarga_orb = 0
                             activaciones_reposo += 1
-                        """
-                        Si la bateria esta por debajo del umbral de ahorro, el modo es de ahorro
-                        - Potencia de ahorro (7W)                              - Tiempo de calculo según la relacion del manual
-                        - Descarga de bytes solo si la imagen se ha procesado  - Hay una activacion de ahorro
-                        """
+                        # En modo ahorro se ajustan potencia y tiempo de cómputo.
                         elif soc_actual <= config.SOC_UMBRAL_AHORRO:
                             modo_aplicado = "GPU_AHORRO_7W"
                             p_activa = config.P_GPU_AHORRO_W
                             t_comp_orb_ms = t_base_ms * config.ALPHA_AHORRO_GPU
                             bytes_descarga_orb = int(fila.get("bytes_procesada", 0)) if seleccionada else 0
                             activaciones_ahorro += 1
-                        """
-                        Si la bateria esta "normal", el modo es normal
-                        - Potencia nominal (15W)                              - Tiempo de calculo base
-                        - Descarga de bytes solo si la imagen se ha procesado 
-                        """
+                        # En modo nominal se usa el tiempo base.
                         else:
                             modo_aplicado = "GPU_NOMINAL_15W"
                             p_activa = config.P_GPU_NOM_W

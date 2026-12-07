@@ -1,0 +1,11 @@
+orbita,imagen,etiqueta_real,p_calima,seleccionada,fase_captura,modo_energia,t_computo_ms,bytes_descarga,t_tx_rf_s,cumple_ventana_orb,temp_c,soc_pct,status
+1,1.jpeg,calima,0.0124,False,SOL,CPU_NOMINAL_5.5W,2.9614,0,0.0,True,54.44,58.41,OK
+2,2.jpeg,calima,20.4337,True,ECLIPSE,CPU_NOMINAL_5.5W,2.3766,98418,0.0492,True,58.92,71.83,OK
+3,3.jpeg,calima,26.0475,True,SOL,CPU_NOMINAL_5.5W,2.2703,93288,0.0466,True,59.51,85.24,OK
+4,4.jpeg,normal,0.0,False,ECLIPSE,CPU_NOMINAL_5.5W,2.1804,0,0.0,True,59.59,91.75,OK
+5,5.jpeg,calima,1.8366,False,SOL,CPU_NOMINAL_5.5W,2.7613,0,0.0,True,59.6,91.75,OK
+6,6.jpeg,normal,3.705,True,ECLIPSE,CPU_NOMINAL_5.5W,2.2815,99891,0.0499,True,59.6,91.75,OK
+7,7.jpeg,normal,0.0147,False,SOL,CPU_NOMINAL_5.5W,2.0979,0,0.0,True,59.6,91.75,OK
+8,8.jpeg,normal,0.0145,False,ECLIPSE,CPU_NOMINAL_5.5W,2.5076,0,0.0,True,59.6,91.75,OK
+9,9.jpeg,normal,1.8345,False,SOL,CPU_NOMINAL_5.5W,2.0084,0,0.0,True,59.6,91.75,OK
+10,10.jpeg,calima,6.3513,True,ECLIPSE,CPU_NOMINAL_5.5W,2.6096,96141,0.0481,True,59.6,91.75,OK

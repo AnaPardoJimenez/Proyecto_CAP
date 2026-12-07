@@ -18,3 +18,7 @@ resultados/*.jpeg
 __pycache__/
 
 src/*.so
+
+my_env/
+
+token.txt

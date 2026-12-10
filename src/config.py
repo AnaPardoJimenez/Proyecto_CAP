@@ -34,7 +34,6 @@ ALPHA_AHORRO_CPU = 2.06   # CPU en modo 7W (1.2 GHz)
 
 # --- PARÁMETROS DE DETECCIÓN DE CALIMA ---
 P_UMBRAL_DEFAULT = 2.0    # % mínimo de píxeles con calima para seleccionar imagen
-UMBRALES_BARRIDO = [0.5, 1.0, 2.0, 3.0, 5.0, 7.5, 10.0]
 
 # --- PARÁMETROS ORBITALES LEO (98 MIN) ---
 ORBITA_DURACION_S = 98 * 60       # 5880 s

@@ -176,8 +176,7 @@ class SimuladorEntornoEspacial:
 
                 # El resto de segundos, no se procesa la imagen, pero si el consumo en reposo
                 else:
-                    temp_c, e_bat_j = self._paso_fisico(temp_c, e_bat_j, en_sol, config.P_GPU_REPOSO_W, dt_paso
-                    )
+                    temp_c, e_bat_j = self._paso_fisico(temp_c, e_bat_j, en_sol, config.P_GPU_REPOSO_W, dt_paso)
                 t_orb += dt_paso
 
             # Se calcula el tiempo de transmisión de bajada a partir del ancho de banda
